@@ -2,6 +2,7 @@
 use std::{env, fs, path::Path, process::Command};
 
 const LIB: &str = r#"
+#[cfg(test)] mod sixteen16;
 const TABLE: [u64; 3] = [3, 5, 7];
 pub fn twice(x: u64) -> u64 { x * 2 }
 pub fn thrice(x: u64) -> u64 { x * 3 }
@@ -31,9 +32,10 @@ use small::*;
 #[test] fn starts_a_program() { assert!(std::process::Command::new(env!("CARGO_BIN_EXE_small")).status().unwrap().success()); }
 #[test] #[ignore] fn ignored() { panic!(); }
 "#;
-const ALL: usize = 14;
+const ALL: usize = 15;
 
-struct Small(std::path::PathBuf);
+/// The folder, and what `cargo still` is always told.
+struct Small(std::path::PathBuf, &'static [&'static str]);
 impl Small {
     fn put(&self, file: &str, text: &str) {
         let to = self.0.join(file);
@@ -43,7 +45,7 @@ impl Small {
     /// The names of the tests that ran, sorted, and all that was said.
     fn still(&self, args: &[&str], word: Option<&str>) -> (Vec<String>, String, bool) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cargo-still"));
-        c.args(["still", "--why", "--tests"]).args(args).current_dir(&self.0).env_remove("CARGO_TARGET_DIR").env_remove("SMALL_WORD");
+        c.args(["still", "--why", "--tests"]).args(self.1).args(args).current_dir(&self.0).env_remove("CARGO_TARGET_DIR").env_remove("SMALL_WORD").env("TERM", "xterm");
         if let Some(w) = word {
             c.env("SMALL_WORD", w);
         }
@@ -58,20 +60,25 @@ impl Small {
         let (ran, said, ok) = self.still(&[], None);
         let mut want: Vec<&str> = tests.iter().chain(&["writes_here"]).copied().collect(); // that one changes a file of the project: always
         want.sort();
-        assert!(ok, "{what}: {said}");
         // on Windows a program is another file after each build, so these two can run more often than they have to; never less
         let ran: Vec<&String> = ran.iter().filter(|r| !cfg!(windows) || want.contains(&&***r) || !["starts_a_program", "(all of it)"].contains(&&***r)).collect();
+        assert!(ok, "{what}: {said}");
         assert_eq!(ran, want, "{what}: {said}");
     }
 }
 
 #[test]
 fn only_what_changed_runs_again() {
-    let small = Small(Path::new(env!("CARGO_TARGET_TMPDIR")).join("small"));
+    let small = Small(Path::new(env!("CARGO_TARGET_TMPDIR")).join("small"), &["--each"]);
     let _ = fs::remove_dir_all(&small.0);
     small.put("Cargo.toml", "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[[test]]\nname = \"own\"\nharness = false\n");
     small.put("src/lib.rs", LIB);
     small.put("src/main.rs", "fn main() { assert_eq!(small::thrice(1) % 3, 0); }\n");
+    // the name of this file is 16 letters long: such a text lies among all else that is 16 bytes long
+    small.put(
+        "src/sixteen16.rs",
+        "#[test] fn by_itself() { for t in [\"sixteen letters.\", \"and 16 once more\", \"0123456789abcdef\"] { assert_eq!(std::hint::black_box(t).len(), 16) } }\n",
+    );
     small.put("tests/all.rs", TESTS);
     small.put("tests/own.rs", "fn main() { assert_eq!(small::twice(1) % 2, 0); }\n");
     small.put("data.txt", "one");
@@ -83,7 +90,7 @@ fn only_what_changed_runs_again() {
 
     let lib = format!("// a remark\n\n{LIB}\npub fn new_one(x: u64) -> u64 {{ x + 9 }}\n");
     small.put("src/lib.rs", &lib);
-    small.expect("a remark and a new function", &["starts_a_program"]); // that program counts as a whole
+    small.expect("a remark and a new function", &[]);
 
     let lib = lib.replace("x * 2", "x * 4");
     small.put("src/lib.rs", &lib.replace("super::twice(4), 8", "super::twice(4), 16"));
@@ -128,6 +135,63 @@ fn only_what_changed_runs_again() {
     assert!(!ok && ran == ["(all of it) --ignored", "ignored"], "what is asked for by hand: {said}");
 }
 
+/// Without `--each` it chooses by itself: tests that are quick together run together, slow ones by themselves.
+#[test]
+fn it_chooses_the_quicker_way() {
+    let quick = Small(Path::new(env!("CARGO_TARGET_TMPDIR")).join("quick"), &[]);
+    let _ = fs::remove_dir_all(&quick.0);
+    quick.put("Cargo.toml", "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n");
+    quick.put("src/lib.rs", "#[inline(never)] pub fn twice(x: u64) -> u64 { x * 2 }\n#[inline(never)] pub fn thrice(x: u64) -> u64 { x * 3 }\n");
+    let tests = "use small::*;
+#[test] fn a() { assert_eq!(twice(2), 4) }
+#[test] fn b() { assert_eq!(thrice(2), 6) }
+#[test] fn c() { assert_eq!(std::fs::read_to_string(\"data.txt\").unwrap(), \"one\") }
+#[test] fn d() { assert!(std::env::var_os(\"SMALL_WORD\").is_none_or(|w| w != \"set\")) }
+";
+    quick.put("tests/all.rs", tests);
+    quick.put("data.txt", "one");
+    let together = ["(all together)"];
+    let runs = |what: &str, want: &[&str]| {
+        let (ran, said, ok) = quick.still(&[], None);
+        assert!(ok && ran == want, "{what}: {said}");
+    };
+    // a red one is named by its own name, each time, and what was not touched is never red
+    let red = |what: &str, word: Option<&str>, names: &[&str]| {
+        for _ in 0..2 {
+            let (_, said, ok) = quick.still(&[], word);
+            let failed: Vec<&str> = said.lines().filter_map(|l| l.strip_prefix("  FAILED small all ")).collect();
+            assert!(!ok && failed == names, "{what}: {said}");
+        }
+    };
+    runs("the first time", &together);
+    runs("nothing changed", &[]);
+    quick.put("src/lib.rs", "#[inline(never)] pub fn twice(x: u64) -> u64 { x * 2 }\n#[inline(never)] pub fn thrice(x: u64) -> u64 { x * 4 }\n");
+    red("a function", None, &["b"]);
+    quick.put("src/lib.rs", "// a remark\n#[inline(never)] pub fn twice(x: u64) -> u64 { x * 2 }\n#[inline(never)] pub fn thrice(x: u64) -> u64 { x * 3 }\n");
+    let (_, said, ok) = quick.still(&[], None);
+    assert!(ok, "well again: {said}");
+    runs("nothing changed after that", &[]);
+    quick.put("data.txt", "two");
+    red("a file", None, &["c"]);
+    quick.put("data.txt", "one");
+    red("a word of the environment", Some("set"), &["d"]);
+    runs("all is as it was", &[]);
+
+    // one that takes long, and one that takes the others down with it
+    quick.put("tests/all.rs", &format!("{tests}#[test] fn slow() {{ std::thread::sleep(std::time::Duration::from_millis(2300)) }}\n"));
+    runs("the first time, with a slow one", &together);
+    runs("nothing changed, with a slow one", &[]);
+    quick.put("data.txt", "one ");
+    let (ran, said, ok) = quick.still(&[], None);
+    assert!(!ok && ran == ["a", "b", "c", "d", "slow"], "now each is followed: {said}");
+    let (ran, said, ok) = quick.still(&[], None);
+    assert!(!ok && ran == ["c"], "only who read it: {said}");
+    quick.put("data.txt", "one");
+    quick.put("tests/more.rs", "#[test] fn falls() { std::process::abort() }\n#[test] fn stands() {}\n");
+    let (_, said, ok) = quick.still(&["--test", "more"], None);
+    assert!(!ok && said.contains("  FAILED small more falls\n") && !said.contains("FAILED small more stands"), "one that ends the program: {said}");
+}
+
 const ODD_LIB: &str = r#"
 std::arch::global_asm!(".globl asm_answer", "asm_answer:", "mov eax, 41", "ret");
 unsafe extern "C" { pub fn asm_answer() -> u32; }
@@ -148,6 +212,13 @@ use std::{fs, process::Command};
 #[test] fn child_word() { assert!(Command::new(env!("CARGO_BIN_EXE_odd")).status().unwrap().success()) }
 #[test] fn made_before() { fs::create_dir_all("target/data").unwrap(); assert_eq!(fs::read_to_string("target/data/fix.txt").unwrap(), "good") }
 #[test] fn temporary() { assert_eq!(fs::read_to_string(std::env::temp_dir().join("cargo-still-odd.txt")).unwrap(), "good") }
+#[test] fn an_object() { assert!(fs::read_to_string("broken.elf").unwrap().ends_with("good")) }
+#[derive(Debug, PartialEq)] struct Place { file: &'static str, row: u32, column: u32 }
+#[inline(never)] fn place() -> Option<Place> { std::hint::black_box(Some(Place { file: "main.rs", row: 3, column: 5 })) }
+#[test] fn like_a_panic() { assert_eq!(place(), Some(Place { file: "main.rs", row: 3, column: 5 })) }
+#[test] fn only_once() { fs::create_dir("target/once").unwrap() }
+#[test] fn starts_cargo() { assert!(Command::new(env!("CARGO")).args(["test", "--lib"]).status().unwrap().success()) }
+#[test] fn has_its_words() { assert!(std::env::var("TERM").is_ok() && std::env::var("RUSTC_WORKSPACE_WRAPPER").is_err()) }
 #[test] fn clock() { assert!(!fs::exists("/proc/self/cwd/late").unwrap_or(false)) }
 #[cfg(target_os = "linux")] mod unix {
     use super::*;
@@ -156,6 +227,9 @@ use std::{fs, process::Command};
     #[test] fn may_run() { assert!(fs::metadata("run.sh").unwrap().permissions().mode() & 0o111 != 0) }
     #[test] fn is_link() { assert!(fs::symlink_metadata("link").unwrap().is_symlink()) }
     #[test] fn past_a_link() { assert_eq!(fs::read_to_string("folder/../d.txt").unwrap(), "good") }
+    #[test] fn by_a_link() { let to = std::env::temp_dir().join("cargo-still-link"); let _ = fs::remove_file(&to); fs::hard_link("linked.txt", &to).unwrap(); let said = fs::read_to_string(&to).unwrap(); fs::remove_file(to).unwrap(); assert_eq!(said, "good") }
+    #[test] fn goes_there() { std::env::set_current_dir("work").unwrap() }
+    #[test] fn odd_path() { assert_eq!(fs::read_to_string("/dev/shm/cargo-still~1.txt").unwrap(), "good") }
     #[test] fn no_such_program() { if let Ok(s) = Command::new("cargo-still-odd").status() { assert!(s.success()) } }
 }
 "#;
@@ -163,7 +237,7 @@ use std::{fs, process::Command};
 /// Things that an earlier version left out though they were red.
 #[test]
 fn what_is_easily_missed() {
-    let odd = Small(Path::new(env!("CARGO_TARGET_TMPDIR")).join("odd"));
+    let odd = Small(Path::new(env!("CARGO_TARGET_TMPDIR")).join("odd"), &["--each"]);
     let _ = fs::remove_dir_all(&odd.0);
     let temporary = env::temp_dir().join("cargo-still-odd.txt");
     let lib = |a: &str, b: &str| odd.put("src/lib.rs", &ODD_LIB.replace(a, b));
@@ -176,9 +250,13 @@ fn what_is_easily_missed() {
     odd.put("bin/none", "");
     fs::write(&temporary, "good").unwrap();
     lib("", "");
+    odd.put("broken.elf", "\x7fELF\x02 broken, but good");
+    odd.put("linked.txt", "good");
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::create_dir_all(odd.0.join("work")).unwrap();
+        fs::write("/dev/shm/cargo-still~1.txt", "good").unwrap();
         fs::set_permissions(odd.0.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         odd.put("far/d.txt", "good");
         odd.put("far/in/x", "");
@@ -197,8 +275,13 @@ fn what_is_easily_missed() {
         }
     };
     good("at first");
-    let (_, said, ok) = odd.still(&[], None);
-    assert!(ok && said.contains(" 0 to run"), "nothing changed: {said}");
+    red("only_once", None);
+    fs::remove_dir(odd.0.join("target/once")).unwrap();
+    odd.put("tests/all.rs", &ODD_TESTS.replace("#[test] fn only_once", "#[test] #[ignore] fn only_once"));
+    good("without it");
+    // cargo changes what lies in target, and a second name is a change of the file itself: those always run
+    let (ran, said, ok) = odd.still(&[], None);
+    assert!(ok && ran.iter().all(|t| ["starts_cargo", "unix::by_a_link"].contains(&&**t)), "nothing changed: {said}");
 
     lib("eax, 41", "eax, 42");
     red("asm", None);
@@ -212,9 +295,24 @@ fn what_is_easily_missed() {
     fs::write(&temporary, "bad!").unwrap();
     red("temporary", None);
     fs::write(&temporary, "good").unwrap();
+    odd.put("broken.elf", "\x7fELF\x02 broken, and evil");
+    red("an_object", None);
+    odd.put("broken.elf", "\x7fELF\x02 broken, but good");
+    odd.put("tests/all.rs", &ODD_TESTS.replace("#[test] fn only_once", "#[test] #[ignore] fn only_once").replacen("row: 3", "row: 4", 1));
+    red("like_a_panic", None);
+    odd.put("tests/all.rs", &ODD_TESTS.replace("#[test] fn only_once", "#[test] #[ignore] fn only_once"));
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
+        odd.put("linked.txt", "bad!");
+        red("unix::by_a_link", None);
+        odd.put("linked.txt", "good");
+        fs::remove_dir(odd.0.join("work")).unwrap();
+        red("unix::goes_there", None);
+        fs::create_dir(odd.0.join("work")).unwrap();
+        fs::write("/dev/shm/cargo-still~1.txt", "bad!").unwrap();
+        red("unix::odd_path", None);
+        fs::write("/dev/shm/cargo-still~1.txt", "good").unwrap();
         lib("B: u32 = 2;", "B: u32 = 200;");
         red("unix::plugins", None);
         lib("", "");
@@ -238,6 +336,8 @@ fn what_is_easily_missed() {
     }
     good("all as it was");
     fs::remove_file(temporary).unwrap();
+    #[cfg(target_os = "linux")]
+    fs::remove_file("/dev/shm/cargo-still~1.txt").unwrap();
 
     // a program that does not even start
     odd.put("tests/all.rs", &(ODD_TESTS.to_string() + "#[cfg(target_os = \"linux\")] #[used] #[unsafe(link_section = \".init_array\")] static EARLY: extern \"C\" fn() = { extern \"C\" fn f() { std::process::abort() } f };\n#[cfg(windows)] #[used] #[unsafe(link_section = \".CRT$XCU\")] static EARLY: extern \"C\" fn() = { extern \"C\" fn f() { std::process::abort() } f };\n"));
