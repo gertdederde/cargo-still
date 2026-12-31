@@ -12,7 +12,7 @@ cd your-project
 cargo still
 ```
 
-It takes what `cargo test` takes (`cargo still -p my_crate --test parser`), and:
+You need Rust 1.89 or newer. It takes what `cargo test` takes (`cargo still -p my_crate --test parser`), and:
 
 | | |
 |---|---|
@@ -34,16 +34,22 @@ On a Windows laptop (12 threads), library and integration tests, in seconds:
 
 So: a lot when your tests are slow, nothing when they are quick and building takes the time. The game's row is an earlier version of this tool that was made for that game alone.
 
-12 mistakes were put into the code of the last two, one at a time (`==` into `!=`, `<` into `>=` and the like). Plain `cargo test` went red on 6 of them, and `cargo still` failed the same tests each time. Nobody's tests saw the other 6.
+12 mistakes were put into the code of the last two, one at a time (`==` into `!=`, `<` into `>=` and the like). Plain `cargo test` went red on 6 of them, and `cargo still` failed the same tests each time. Nobody's tests saw the other 6. On Linux the same was done with 102 mistakes in semver, hashbrown, indexmap and tempfile: 46 turned a test red, and none of those tests would have been left out.
 
 ## What it can't do
 
 - Only 64 bit x86, Linux and Windows. Anywhere else it simply runs `cargo test`.
-- A test that writes files among your sources, or that could not be followed, runs every time.
+- A test that writes files among your sources, that changes a file which was there before, or that could not be followed, runs every time.
+- The line and column that a panic (or `Location::caller()`) tells do not count as a change, or every comment would. A test that checks that number can be left out wrongly. So can one that looks at the time a file was last changed.
 - A test that leans on the clock, on chance or on the network can change its outcome with nothing for us to see. Run `cargo still --all` now and then, and plain `cargo test` in CI.
-- Tests in the documentation are left to `cargo test`.
+- Each test runs in a process of its own, as with nextest. Tests that need each other in one process can behave otherwise. A test that fails beside others is run once more alone; if it passes then, it says so and counts as passed.
+- A program that your test starts counts as a whole, and with it all environment variables (on Linux). So such tests run more often, on Windows after every build.
+- With `harness = false` the whole program is one test. Of what stands behind `--`, the ordinary test programs only get names, `--exact`, `--skip`, `--ignored` and `--include-ignored`.
+- A runner or a `RUSTC_WORKSPACE_WRAPPER` of your own is not used.
+- Windows with the MSVC toolchain is written but was never tried. On `x86_64-pc-windows-gnu` it switches on one unstable compiler option for your own crates (`-Zfunction-sections`), because without it all functions lie in one heap there.
+- Tests in the documentation are run by `cargo test` each time (`--tests` leaves them out).
 - The first run is followed like a debugger would, and can be slower than usual.
-- It is young: tried on a handful of projects.
+- It is young: tried on a handful of projects. On Linux, following many tiny tests costs more than running them: indexmap's 190 take 0.5 s by `cargo test` and 3.3 s the first time here.
 
 ## Others
 
