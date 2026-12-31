@@ -1,6 +1,6 @@
 # cargo still
 
-`cargo test`, without the tests nothing has changed for.
+Only reruns the Rust tests your change can affect. Works on Linux and Windows.
 
 The first time a test passes, `cargo still` remembers what it went through: every function, the numbers and tables those functions read, every file it opened and every environment variable it asked for. Next time a test only runs when one of those is different. It compares the compiled machine code, not the text, so a comment, a moved function or a new function nobody calls reruns nothing.
 
