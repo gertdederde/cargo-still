@@ -1,0 +1,15 @@
+[package]
+name = "cargo-still"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "cargo test that leaves out the tests nothing has changed for: it compares the machine code, data, files and environment each test really used"
+keywords = ["test", "cargo", "incremental", "selection", "subcommand"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
+readme = "README.md"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
