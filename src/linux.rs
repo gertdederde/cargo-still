@@ -47,6 +47,8 @@ struct Filter {
 /// What a watched call means: the letter of its row, and which arguments hold the folder and the path (-1: relative to where the program stands).
 const WATCHED: &[(u32, char, i8, u8)] = &[
     (2, 'o', -1, 0),
+    (59, 's', -1, 0),
+    (322, 's', 0, 1),
     (257, 'o', 0, 1),
     (437, 'O', 0, 1),
     (85, 'w', -1, 0),
@@ -191,6 +193,11 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
         Rule { code: 0x06, yes: 0, no: 0, k: 0x7fff_0000 },
         Rule { code: 0x20, yes: 0, no: 0, k: 0 },
     ];
+    // The first start is the test's own, before anybody can answer for it: it is known by the place where its path stands.
+    let own = command.get_program().as_encoded_bytes().as_ptr() as u64;
+    let jump = |k: u32, no: u8| Rule { code: 0x15, yes: 0, no, k };
+    let (load, end) = (|k: u32| Rule { code: 0x20, yes: 0, no: 0, k }, |k: u32| Rule { code: 0x06, yes: 0, no: 0, k });
+    rules.extend([jump(59, 6), load(16), jump(own as u32, 3), load(20), jump((own >> 32) as u32, 1), end(0x7fff_0000), end(0x7ff0_0000)]);
     for w in WATCHED {
         rules.extend([Rule { code: 0x15, yes: 0, no: 1, k: w.0 }, Rule { code: 0x06, yes: 0, no: 0, k: 0x7ff0_0000 }]);
     }
@@ -253,6 +260,7 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
                 p.lay(base, at, &mut was)?;
             } else if let Ok(name) = fs::read_link(format!("/proc/{pid}/exe")) {
                 seen.row('r', &name.to_string_lossy());
+                seen.words = Words::Unseen; // what it asks for is not seen: all words count
             }
             of.insert(pid, pid);
             programs.insert(pid, p);
@@ -263,6 +271,10 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
             let mut new = 0u64;
             unsafe { ptrace(0x4201, pid, std::ptr::null_mut(), &mut new as *mut u64 as _) };
             let new = new as i32;
+            if of.contains_key(&new) || fs::metadata(format!("/proc/{new}/exe")).is_err() {
+                on(pid, 0);
+                continue;
+            }
             if event == 3 {
                 of.insert(new, *of.get(&pid).unwrap_or(&pid));
             } else {
@@ -287,7 +299,11 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
                 of.insert(pid, group);
                 if group == pid && !programs.contains_key(&pid) {
                     let mut p = Program::open(pid)?;
-                    p.base = programs.get(&root).and_then(|q| q.base).filter(|_| same(pid));
+                    if same(pid)
+                        && let Some(q) = programs.get(&root)
+                    {
+                        (p.base, p.words, p.looked) = (q.base, q.words.clone(), q.looked);
+                    }
                     programs.insert(pid, p);
                 }
             }
@@ -377,18 +393,24 @@ fn called(p: &Program, pid: i32, r: &Regs, seen: &mut Seen) {
             continue;
         };
         let what = match what {
-            'o' => {
-                if args[path as usize + 1] & 0x3 == 0 && args[path as usize + 1] & 0x40 == 0 {
+            'o' | 'O' => {
+                let mut b = args[path as usize + 1].to_le_bytes();
+                if what == 'O' {
+                    let _ = p.memory.read_at(&mut b, args[2]);
+                }
+                let how = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if how & 0x43 == 0 {
                     'r'
+                } else if how & 0x40_0000 != 0 {
+                    's' // a file without a name, in this folder
+                } else if how & 0x200 == 0 && Path::new(&full).exists() {
+                    'W'
                 } else {
                     'w'
                 }
             }
-            'O' => {
-                let mut b = [0u8; 8];
-                let _ = p.memory.read_at(&mut b, args[2]);
-                if b[0] & 0x43 == 0 { 'r' } else { 'w' }
-            }
+            // it asks for a new folder, and will hear that there is one
+            'w' if matches!(r[NUMBER], 83 | 258) && Path::new(&full).exists() => 's',
             w => w,
         };
         seen.row(what, &full);

@@ -106,7 +106,7 @@ pub fn link(args: &[String]) -> ! {
         } else {
             (image::functions(&exe)?, system_files(&String::from_utf8_lossy(&done.stdout)))
         };
-        parts::write(&files, &functions, &more, &kind, &parts)
+        parts::write(&files, &functions, &(more + &told(&all, &out)), &kind, &parts)
     });
     if !matches!(written, Ok(Some(()))) {
         // then this program counts as a whole
@@ -116,12 +116,32 @@ pub fn link(args: &[String]) -> ! {
     exit(0)
 }
 
+/// What the linker was told beside the files to join: numbers it fills in, scripts it follows. Folders do not count, nor names that are new each time.
+fn told(all: &[String], made: &str) -> String {
+    let ours = [".o", ".obj", ".rlib", ".a", ".lib", ".so", ".dll", ".exe"];
+    let mut out = String::new();
+    for word in all.iter().flat_map(|a| a.split([',', '='])) {
+        let folder = word.contains('\\') || word.rfind('/').is_some_and(|i| i > 0);
+        let path = word.trim_start_matches("-T");
+        if !folder {
+            out += word;
+        } else if !word.ends_with(made) && !ours.iter().any(|e| path.ends_with(e)) && !path.contains(".so.") && Path::new(path).is_file() {
+            out += &crate::sum::Sum::of(&fs::read(path).unwrap_or_default());
+        }
+        out.push(' ');
+    }
+    out
+}
+
 /// Out of what the linker said: everything that went in beside our own objects, by name and content.
 fn system_files(said: &str) -> String {
     let mut all: Vec<String> = said
         .lines()
         .map(|l| l.trim().trim_start_matches('(').split(")").next().unwrap_or_default().split('(').next().unwrap_or_default().trim())
-        .filter(|f| !f.contains(".rlib") && !f.contains(".rcgu.o") && !f.ends_with("symbols.o") && !f.contains(".so"))
+        .filter(|f| {
+            let name = f.rsplit(['/', '\\']).next().unwrap_or_default();
+            !name.contains(".rlib") && !name.contains(".rcgu.o") && name != "symbols.o" && !name.ends_with(".so") && !name.contains(".so.")
+        })
         .filter_map(|f| Some(format!("{} {}", Path::new(f).file_name()?.to_string_lossy(), crate::sum::Sum::of(&fs::read(f).ok()?))))
         .collect();
     all.sort();

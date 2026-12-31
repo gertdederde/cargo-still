@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 use std::{collections::HashMap, env, ffi::OsString, fs};
 
-const NOTES: &str = "STILL_NOTES";
+pub const NOTES: &str = "STILL_NOTES";
 const HELP: &str = "\
 cargo still: only reruns the tests your change can affect
 
@@ -40,7 +40,7 @@ pub fn note(args: &[String]) -> ! {
     let exe = PathBuf::from(&args[0]);
     let beside = PathBuf::from(format!("{}.parts", args[0]));
     let (Some(notes), true) = (env::var_os(NOTES), beside.is_file()) else {
-        exit(Command::new(&exe).args(&args[1..]).status().map_or(101, |s| s.code().unwrap_or(101)));
+        exit(Command::new(&exe).args(&args[1..]).env_remove(NOTES).status().map_or(101, |s| s.code().unwrap_or(101)));
     };
     let mut text = String::new();
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
@@ -87,7 +87,8 @@ impl Program {
         }
         c
     }
-    fn list(&self) -> Vec<String> {
+    /// The names of its tests, or what it said when it could not even tell them.
+    fn list(&self) -> Result<Vec<String>, String> {
         let mut args = vec![];
         let mut rest = self.args.iter();
         while let Some(a) = rest.next() {
@@ -99,16 +100,20 @@ impl Program {
                 _ => args.push(a.clone()),
             }
         }
-        let names = |more: &[&str]| -> Vec<String> {
-            let out = self.command().args(&args).args(["--list", "--format", "terse"]).args(more).output();
-            String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).lines().filter_map(|l| l.strip_suffix(": test").map(String::from)).collect()
+        let names = |more: &[&str]| -> Result<Vec<String>, String> {
+            let out = self.command().args(&args).args(["--list", "--format", "terse"]).args(more).output().map_err(|e| e.to_string())?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() {
+                return Err(format!("{said}{}it ends with {}", String::from_utf8_lossy(&out.stderr), out.status));
+            }
+            Ok(said.lines().filter_map(|l| l.strip_suffix(": test").map(String::from)).collect())
         };
-        let all = names(&[]);
+        let all = names(&[])?;
         if args.iter().any(|a| a == "--ignored" || a == "--include-ignored") {
-            return all;
+            return Ok(all);
         }
-        let ignored = names(&["--ignored"]);
-        all.into_iter().filter(|n| !ignored.contains(n)).collect()
+        let ignored = names(&["--ignored"])?;
+        Ok(all.into_iter().filter(|n| !ignored.contains(n)).collect())
     }
 }
 
@@ -136,9 +141,15 @@ fn word(json: &str, key: &str) -> Option<String> {
     }
 }
 
-fn setup(target: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+/// Also returns a lock that is held to the end: a second one at the same time would build other programs under the first.
+fn setup(target: &Path) -> std::io::Result<(PathBuf, PathBuf, fs::File)> {
     let still = target.join("still");
     fs::create_dir_all(&still)?;
+    let lock = fs::File::create(still.join("lock"))?;
+    if lock.try_lock().is_err() {
+        eprintln!("cargo still: another one is busy in this target folder; waiting for it");
+        lock.lock()?;
+    }
     let me = env::current_exe()?;
     let mine = still.join(format!("cargo-still{}", env::consts::EXE_SUFFIX));
     let joins = still.join(format!("{}{}", compile::LINKER, env::consts::EXE_SUFFIX));
@@ -154,7 +165,7 @@ fn setup(target: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     let notes = still.join(format!("notes-{}", std::process::id()));
     let _ = fs::remove_dir_all(&notes);
     fs::create_dir_all(&notes)?;
-    Ok((mine, notes))
+    Ok((mine, notes, lock))
 }
 
 pub fn still(args: &[String]) -> ! {
@@ -188,11 +199,20 @@ pub fn still(args: &[String]) -> ! {
         eprintln!("cargo still: only 64 bit x86 on Linux and Windows is followed; here all tests run, by cargo test");
         exit(Command::new(cargo).arg("test").args(rest).args(&args[cut..]).status().map_or(1, |s| s.code().unwrap_or(1)));
     }
+    let host = env!("STILL_HOST");
+    let runner = |me: &Path, list: bool| {
+        let me = me.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        if list { format!("target.{host}.runner=[\"{me}\",\"__note\"]") } else { format!("target.{host}.runner=\"{me} __note\"") }
+    };
     let mut about = Command::new(&cargo);
     about.args(["metadata", "--no-deps", "--format-version", "1"]);
     if let Some(i) = rest.iter().position(|a| a == "--manifest-path") {
         about.args(&rest[i..(i + 2).min(rest.len())]);
     }
+    // cargo takes a list only when a project's own runner is a list too, or absent
+    let mut trial = Command::new(&cargo);
+    trial.args(about.get_args()).arg("--config").arg(runner(Path::new("x"), true));
+    let list = trial.output().is_ok_and(|o| o.status.success());
     let about = about.stderr(Stdio::inherit()).output().unwrap_or_else(|e| stop(&format!("cargo does not start: {e}")));
     let about = String::from_utf8_lossy(&about.stdout);
     let (Some(target), Some(root)) = (word(&about, "target_directory"), word(&about, "workspace_root")) else { stop("this is no cargo project") };
@@ -201,12 +221,14 @@ pub fn still(args: &[String]) -> ! {
         let _ = fs::remove_dir_all(target.join("still").join("passed"));
         exit(0);
     }
-    let (me, notes) = setup(&target).unwrap_or_else(|e| stop(&format!("cannot write in {}: {e}", target.display())));
+    let (me, notes, _lock) = setup(&target).unwrap_or_else(|e| stop(&format!("cannot write in {}: {e}", target.display())));
 
     // cargo builds, and calls `note` for each test program instead of running it
     let begun = Instant::now();
-    let quoted = me.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-    rest.extend(["--no-fail-fast".into(), "--config".into(), format!("target.{}.runner=[\"{quoted}\",\"__note\"]", env!("STILL_HOST"))]);
+    if !rest.iter().any(|a| a == "--no-fail-fast") {
+        rest.push("--no-fail-fast".into());
+    }
+    rest.extend(["--config".into(), runner(&me, list)]);
     let built = Command::new(&cargo).arg("test").args(&rest).args(&args[cut..]).env("RUSTC_WORKSPACE_WRAPPER", &me).env(NOTES, &notes).status();
     let documentation = built.map_or(1, |s| s.code().unwrap_or(1)); // it fails when it cannot build, or a test in the documentation is red
     let mut written: Vec<PathBuf> = fs::read_dir(&notes).into_iter().flatten().flatten().map(|f| f.path()).collect();
@@ -219,28 +241,36 @@ pub fn still(args: &[String]) -> ! {
     let built = begun.elapsed().as_secs_f32();
 
     let memory = Memory::new(&root, &target);
-    let read: Vec<(Parts, String, Vec<String>)> = std::thread::scope(|s| {
+    let read: Vec<(Parts, String, Result<Vec<String>, String>)> = std::thread::scope(|s| {
         let all: Vec<_> = programs
             .iter()
             .map(|p| {
                 s.spawn(|| {
                     let parts = Parts::read(Path::new(&format!("{}.parts", p.exe.display()))).unwrap_or_default();
-                    let names = if parts.harness { p.list() } else { vec![] };
+                    let names = if parts.harness { p.list() } else { Ok(vec![]) };
                     (parts, image::as_it_runs(&p.exe).unwrap_or_default(), names)
                 })
             })
             .collect();
         all.into_iter().map(|t| t.join().unwrap()).collect()
     });
-    let (mut todo, mut left, mut saved) = (vec![], 0, 0f32);
+    let (mut todo, mut left, mut saved, mut failed) = (vec![], 0, 0f32, 0);
     let now: Vec<Now> = programs.iter().zip(&read).map(|(p, r)| Now { parts: &r.0, whole: &r.1, environment: &p.environment }).collect();
     for ((program, (parts, _, names)), now) in programs.iter().zip(&read).zip(&now) {
         let word = |k: &str| program.environment.iter().find(|e| e.0 == k).map(|e| e.1.to_string_lossy().into_owned()).unwrap_or_default();
         let stem = program.exe.file_stem().unwrap_or_default().to_string_lossy();
         let bin = format!("{} {}", word("CARGO_PKG_NAME"), stem.rsplit_once('-').map_or(&*stem, |s| s.0));
-        let names: Vec<Option<String>> = if parts.harness { names.iter().cloned().map(Some).collect() } else { vec![None] };
+        let names: Vec<Option<String>> = match names {
+            Ok(names) if parts.harness => names.iter().cloned().map(Some).collect(),
+            Ok(_) => vec![None],
+            Err(said) => {
+                failed += 1;
+                println!("\n  FAILED {bin}: it does not start\n{said}");
+                continue;
+            }
+        };
         for name in names {
-            let id = format!("{bin} {}", name.as_deref().unwrap_or("(all of it)"));
+            let id = format!("{bin} {}", name.clone().unwrap_or(["(all of it)"].into_iter().chain(program.args.iter().map(|a| &**a)).collect::<Vec<_>>().join(" ")));
             let known = memory.known(&id);
             let mut reasons: Vec<Option<String>> = known.iter().map(|k| memory.changed(now, k)).collect();
             let same = reasons.iter().position(|r| r.is_none());
@@ -287,7 +317,7 @@ pub fn still(args: &[String]) -> ! {
         }
     });
     // what was red beside others is tried once more alone, and not looked at
-    let mut failed = 0;
+    let broken = failed;
     for (t, _) in red.into_inner().unwrap() {
         let (ok, said) = plain(&t, &target);
         if ok {
@@ -311,7 +341,7 @@ pub fn still(args: &[String]) -> ! {
             never.iter().for_each(|(id, why)| println!("  {id}: {why}"))
         }
     }
-    println!("still: {} passed or unchanged, {failed} failed, {:.1} s", count + left - failed, begun.elapsed().as_secs_f32());
+    println!("still: {} passed or unchanged, {failed} failed, {:.1} s", count + left + broken - failed, begun.elapsed().as_secs_f32());
     exit(if failed > 0 { 101 } else { documentation });
 }
 
@@ -322,6 +352,8 @@ fn prepared(t: &Test, said: &Path) -> Command {
     let mut c = t.program.command();
     if let Some(name) = &t.name {
         c.args([name, "--exact", "--nocapture", "--include-ignored"]);
+    } else {
+        c.args(&t.program.args);
     }
     if let Ok(f) = fs::File::create(said)
         && let Ok(g) = f.try_clone()
@@ -352,8 +384,11 @@ fn once(t: &Test, memory: &Memory, target: &Path) -> Result<Result<(), String>, 
     let seconds = clock.elapsed().as_secs_f32();
     let text = fs::read(&said).unwrap_or_default();
     let _ = fs::remove_file(&said);
+    if !seen.as_ref().is_ok_and(|s| s.ok) {
+        memory.forget(&t.id, t.now); // red once is reason enough to look again the next time
+    }
     match seen {
-        Ok(seen) if seen.ok => Ok(memory.learn(&seen, t.now, seconds, began).map(|k| memory.keep(&t.id, k))),
+        Ok(seen) if seen.ok => Ok(memory.learn(&seen, t.now, t.name.as_deref(), seconds, began).map(|k| memory.keep(&t.id, k))),
         Ok(_) => Err(text),
         // it cannot be followed here (a container that forbids it): then it only runs
         Err(e) => match plain(t, target) {

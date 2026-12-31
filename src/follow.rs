@@ -13,7 +13,7 @@ pub struct Seen {
     pub ok: bool,
     /// For each function: did the test go into it?
     pub hit: Vec<bool>,
-    /// In the order they came, each once: `r` a file read, `s` looked at, `l` a folder listed, `k` a link read, `w` changed or made, `e` a word of the environment.
+    /// In the order they came, each once: `r` a file read, `s` looked at, `l` a folder listed, `k` a link read, `w` changed or made, `W` changed while its old content counts, `e` a word of the environment.
     pub rows: Vec<(char, String)>,
     pub known: HashSet<(char, String)>,
     pub words: Words,

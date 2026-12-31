@@ -2,6 +2,7 @@
 //! refers to, however deep: numbers, tables, texts. A call counts by the name of who is called; whether that one changed is his own fingerprint.
 //!
 //! One thing is left out on purpose: the row and column in a panic's `Location` (its file stays). A remark higher up in a file is no change of the program.
+use crate::image::n64;
 use crate::object::{Is, Kind, Object, members};
 use crate::sum::Sum;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -148,7 +149,10 @@ impl Program {
         } else {
             let part = &body[from.min(body.len())..to.min(body.len())];
             // core::panic::Location: a pointer to the file name, its length, row, column
-            let location = !s.is.code && part.len() == 24 && matches!(s.relocs[..], [r] if r.at == 0 && self.names_a_source_file(o, r.symbol, r.plus));
+            let nameless =
+                || o.symbols.iter().filter(|y| y.section == section && y.is != Is::Section).all(|y| ["anon.", "alloc_", ".rdata", ".data"].iter().any(|n| y.name.contains(n)));
+            let numbers = |at: usize| n64(part, at) >> 32 != 0 && n64(part, at) as u32 != 0;
+            let location = !s.is.code && part.len() == 24 && numbers(16) && matches!(s.relocs[..], [r] if r.at == 0 && self.names_a_source_file(o, r.symbol, r.plus)) && nameless();
             h.put(if location { &part[..16] } else { part });
         }
         for r in s.relocs.iter().filter(|r| (from as u64..to as u64).contains(&r.at)) {
@@ -177,14 +181,19 @@ impl Program {
         if s.is.code {
             // who is called is seen while it runs; here only that it is him
             let (mut name, mut plus) = (if y.is == Is::Section { &s.name } else { &y.name }, plus);
+            let mut start = y.is == Is::Function && offset == 0;
             if y.is == Is::Section {
                 let inside = o.symbols.iter().filter(|f| f.section == y.section && f.is == Is::Function && f.value as i64 <= offset);
                 if let Some(f) = inside.max_by_key(|f| f.value) {
                     (name, plus) = (&f.name, plus - f.value as i64);
+                    start = f.value as i64 == offset;
                 }
             }
             h.put(self.plain(name).as_bytes());
             h.num(plus as u64);
+            if !start {
+                self.put((object, y.section, 0, s.len), seen, h); // nobody is seen to come in here: so what stands there counts
+            }
             return;
         }
         let ways = match code {
@@ -239,6 +248,51 @@ impl Program {
         }
     }
 
+    /// The section a symbol stands for, wherever it lies.
+    fn section_of(&self, object: usize, symbol: u32) -> Option<(usize, usize)> {
+        let y = self.objects[object].symbols.get(symbol as usize)?;
+        let (o, s) = if y.section != 0 { (object, symbol as usize) } else { *self.named.get(&y.name)? };
+        Some((o, self.objects[o].symbols[s].section))
+    }
+
+    /// The tests that a `main` made by rustc hands over, if this is one: descriptions with names, a source file and a function, by themselves or in a row of addresses.
+    fn tests_of(&self, object: usize, section: usize) -> Vec<(usize, usize)> {
+        let data = |(o, s): (usize, usize)| -> Vec<(usize, usize)> {
+            self.objects[o].sections[s].relocs.iter().filter_map(|r| self.section_of(o, r.symbol)).filter(|(o, s)| !self.objects[*o].sections[*s].is.code).collect()
+        };
+        let test = |&(o, s): &(usize, usize)| {
+            let r = &self.objects[o].sections[s].relocs;
+            let calls = r.iter().any(|r| self.section_of(o, r.symbol).is_some_and(|(o, s)| self.objects[o].sections[s].is.code));
+            calls && r.iter().any(|r| self.names_a_source_file(&self.objects[o], r.symbol, r.plus))
+        };
+        let near = data((object, section));
+        let rows = near.iter().filter(|(o, s)| self.objects[*o].sections[*s].relocs.len() * 8 == self.objects[*o].sections[*s].len);
+        let far: Vec<_> = rows.flat_map(|r| data(*r)).collect();
+        near.into_iter().chain(far).filter(test).collect()
+    }
+
+    /// All texts in a description of a test (its name is one of them), and its fingerprint: all but the rows and columns where it stands in the source.
+    fn test(&self, (object, section): (usize, usize)) -> (Vec<String>, String) {
+        let o = &self.objects[object];
+        let (s, body) = (&o.sections[section], o.body(section));
+        let (mut texts, mut h, mut seen) = (vec![], Sum::new(), HashMap::new());
+        let address = |at: usize| s.relocs.iter().find(|r| r.at == at as u64);
+        for at in (0..body.len()).step_by(8) {
+            if let Some(r) = address(at) {
+                self.put_target(object, None, r.kind, r.symbol, r.plus, &mut seen, &mut h);
+                let to = o.symbols.get(r.symbol as usize).filter(|y| y.section != 0 && !o.sections[y.section].is.code);
+                let from = to.map(|y| (y.section, (y.value as i64 + r.plus) as usize));
+                texts.extend(from.and_then(|(s, a)| Some(String::from_utf8_lossy(o.body(s).get(a..a.checked_add(n64(body, at + 8) as usize)?)?).into_owned())));
+                continue;
+            }
+            // a length stands behind an address, a choice is small, and what is unused is large
+            let n = n64(body, at);
+            let place = (4..1 << 32).contains(&n) && (at == 0 || address(at - 8).is_none());
+            h.num(if place { 4 } else { n });
+        }
+        (texts, h.end())
+    }
+
     fn names_a_source_file(&self, o: &Object, symbol: u32, plus: i64) -> bool {
         let Some(y) = o.symbols.get(symbol as usize).filter(|y| y.section != 0) else { return false };
         let b = o.body(y.section);
@@ -255,6 +309,22 @@ impl Program {
 /// runs before `main` and what each thread starts with is taken from all of them.
 pub fn write(files: &[PathBuf], functions: &[(u64, String)], more: &str, kind: &str, to: &Path) -> Option<()> {
     let program = Program::read(files)?;
+    // A `main` that rustc made does nothing but hand over the tests. Each of them counts by its own description, so one new test does not make all others run.
+    let (mut tests, mut frames) = (BTreeSet::new(), HashSet::new());
+    if kind == "harness" {
+        for i in 0..program.objects.len() {
+            let mains: BTreeSet<usize> = program.objects[i].symbols.iter().filter(|y| y.is == Is::Function && y.section != 0 && is_main(&y.name)).map(|y| y.section).collect();
+            for s in mains {
+                let all = program.tests_of(i, s);
+                if !all.is_empty() {
+                    frames.insert((i, s));
+                }
+                for (texts, sum) in all.into_iter().map(|t| program.test(t)) {
+                    tests.extend(texts.into_iter().filter(|t| !t.contains('\n')).map(|t| (t, sum.clone())));
+                }
+            }
+        }
+    }
     let wanted: HashSet<&str> = functions.iter().map(|f| &*f.1).collect();
     let mut always = BTreeSet::from([Sum::of(more.as_bytes())]);
     let mut sums: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -262,7 +332,7 @@ pub fn write(files: &[PathBuf], functions: &[(u64, String)], more: &str, kind: &
     for (i, o) in program.objects.iter().enumerate() {
         for (k, s) in o.sections.iter().enumerate() {
             let early = [".init_array", ".fini_array", ".ctors", ".CRT$"].iter().any(|n| s.name.starts_with(n));
-            if s.is.loaded && (s.is.thread_local || early) {
+            if s.is.loaded && (s.is.thread_local || early || gathered(&s.name)) {
                 always.insert(program.alone((i, k, 0, s.len)));
             }
         }
@@ -270,9 +340,11 @@ pub fn write(files: &[PathBuf], functions: &[(u64, String)], more: &str, kind: &
             let Some(name) = wanted.get(&*y.name) else { continue };
             let s = &o.sections[y.section];
             let (mut h, mut seen) = (Sum::new(), HashMap::new());
-            program.put((i, y.section, 0, s.len), &mut seen, &mut h);
-            for with in &s.with {
-                program.put((i, *with, 0, o.sections[*with].len), &mut seen, &mut h);
+            if !frames.contains(&(i, y.section)) {
+                program.put((i, y.section, 0, s.len), &mut seen, &mut h);
+                for with in &s.with {
+                    program.put((i, *with, 0, o.sections[*with].len), &mut seen, &mut h);
+                }
             }
             let plain = known.entry(name).or_insert_with(|| program.plain(name));
             sums.entry(plain.clone()).or_default().insert(h.end());
@@ -290,7 +362,57 @@ pub fn write(files: &[PathBuf], functions: &[(u64, String)], more: &str, kind: &
         let all: String = names.iter().flat_map(|n| sums[*n].iter().map(|s| &**s)).collect();
         out += &format!("{a:x} {} {}\n", Sum::of(all.as_bytes()), names.into_iter().collect::<Vec<_>>().join(" + "));
     }
+    for (name, sum) in tests {
+        out += &format!("test {sum} {name}\n");
+    }
     fs::write(to, out).ok()
+}
+
+/// A section with a name of its own, that a program walks through from its start to its end: nobody refers to what lies in it.
+fn gathered(name: &str) -> bool {
+    let usual = [
+        "text",
+        "rodata",
+        "rdata",
+        "data",
+        "bss",
+        "tdata",
+        "tbss",
+        "tls",
+        "eh_frame",
+        "gcc_except_table",
+        "xdata",
+        "pdata",
+        "debug",
+        "note",
+        "comment",
+        "init",
+        "fini",
+        "idata",
+        "edata",
+        "drectve",
+        "llvm",
+        "rsrc",
+        "ldata",
+        "lrodata",
+        "lbss",
+        "sdata",
+        "gnu",
+        "stapsdt",
+        "probes",
+    ];
+    !name.is_empty() && !name.strip_prefix('.').is_some_and(|n| usual.iter().any(|u| n.starts_with(u)))
+}
+
+/// `main` right in the crate, in both ways that names are written.
+fn is_main(name: &str) -> bool {
+    match name.strip_prefix("_ZN") {
+        Some(rest) => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            rest[..digits].parse::<usize>().ok().and_then(|n| rest.get(digits + n..)).is_some_and(|r| r.starts_with("4main17h"))
+        }
+        None => name.starts_with("_RNvCs") && name.ends_with("4main") && crates(name).len() == 1,
+    }
 }
 
 /// The same read back.
@@ -303,6 +425,8 @@ pub struct Parts {
     pub names: Vec<String>,
     pub long: HashMap<String, String>,
     pub sums: HashMap<String, String>,
+    /// How each test is described (must it panic, and such), by its name.
+    pub tests: HashMap<String, String>,
 }
 impl Parts {
     pub fn read(path: &Path) -> Option<Parts> {
@@ -311,7 +435,12 @@ impl Parts {
         let mut p = Parts { harness: lines.next()? == "harness", always: lines.next()?.into(), ..Default::default() };
         for l in lines {
             let mut w = l.splitn(3, ' ');
-            let (at, sum, name) = (u64::from_str_radix(w.next()?, 16).ok()?, w.next()?, w.next()?);
+            let (at, sum, name) = (w.next()?, w.next()?, w.next()?);
+            if at == "test" {
+                *p.tests.entry(name.into()).or_default() += sum;
+                continue;
+            }
+            let at = u64::from_str_radix(at, 16).ok()?;
             let short = Sum::of(name.as_bytes())[..16].to_string();
             p.at.push(at);
             p.names.push(short.clone());

@@ -391,7 +391,12 @@ fn asked(p: &Prog, d: Door, r: &Regs, seen: &mut Seen) {
                 let stack = |n: u64| p.n64(r.get(RSP) + n).map(|v| v as u32);
                 let (kind, more) = if d == Door::Create { (stack(0x40)?, stack(0x48)?) } else { (1, stack(0x30)?) };
                 let Some(n) = p.path(r.get(R8))? else { return Some(None) };
-                let k = if access & 0x5001_0116 != 0 || kind != 1 || more & 0x1000 != 0 {
+                let there = std::path::Path::new(&n).exists();
+                let k = if there && kind == 2 {
+                    's' // it asks for a new one, and will hear that there is one
+                } else if there && matches!(kind, 1 | 3) && access & 0x5000_0006 != 0 {
+                    'W'
+                } else if access & 0x5001_0116 != 0 || kind != 1 || more & 0x1000 != 0 {
                     'w'
                 } else if access & 0x8200_0001 == 0 {
                     's'
