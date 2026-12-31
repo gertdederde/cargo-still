@@ -1,0 +1,130 @@
+//! Stands between cargo and the compiler, and between the compiler and the linker, for the crates of the workspace only.
+use crate::{image, parts};
+use std::{env, fs, path::Path, path::PathBuf, process::Command, process::exit};
+
+/// The name this program has when it is called as the linker. The compiler judges a linker by its name; this one tells it nothing.
+pub const LINKER: &str = "still-joins";
+const REAL: &str = "STILL_REAL_LINKER";
+const KIND: &str = "STILL_KIND";
+
+fn code(status: std::io::Result<std::process::ExitStatus>, what: &str) -> i32 {
+    status.map(|s| s.code().unwrap_or(1)).unwrap_or_else(|e| {
+        eprintln!("cargo still: {what} does not start: {e}");
+        1
+    })
+}
+
+/// Called by cargo as `cargo-still rustc <what rustc gets>`.
+pub fn compile(rustc: &str, args: &[String]) -> ! {
+    let mut c = Command::new(rustc);
+    c.args(args);
+    let after = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| &**s);
+    let name = after("--crate-name").unwrap_or("___");
+    let target = after("--target").or(args.iter().find_map(|a| a.strip_prefix("--target="))).unwrap_or(env!("STILL_HOST"));
+    let free_windows = target.contains("-windows-gnu");
+    if name != "___" && target.starts_with("x86_64-") {
+        if free_windows {
+            // Each function in a section of its own, as every other target has it. For this one rustc still calls the choice unstable, and has to be told that we know.
+            c.arg("-Zfunction-sections=yes").env("RUSTC_BOOTSTRAP", "1");
+        }
+        let harness = args.iter().any(|a| a == "--test");
+        let plain = args.windows(2).any(|w| w[0] == "--cfg" && w[1] == "test");
+        let joins = env::current_exe().ok().map(|e| e.with_file_name(format!("{LINKER}{}", env::consts::EXE_SUFFIX))).filter(|j| j.is_file());
+        if let Some(joins) = joins.filter(|_| harness || plain) {
+            let theirs = args.iter().filter_map(|a| a.strip_prefix("-Clinker=").or(a.strip_prefix("linker="))).next_back();
+            let default = if target.contains("-msvc") {
+                "link.exe"
+            } else if target.contains("-windows-gnullvm") {
+                "x86_64-w64-mingw32-clang"
+            } else if free_windows {
+                "x86_64-w64-mingw32-gcc"
+            } else {
+                "cc"
+            };
+            c.env(REAL, theirs.unwrap_or(default)).env(KIND, if harness { "harness" } else { "plain" }).arg(format!("-Clinker={}", joins.display()));
+            if args.iter().any(|a| a == "strip=symbols" || a == "-Cstrip=symbols") {
+                c.arg("-Cstrip=none");
+            }
+            // with a linker of another name rustc no longer sees that it must bring its own small libraries along
+            if target.ends_with("-windows-gnu")
+                && cfg!(windows)
+                && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|d| d.join("x86_64-w64-mingw32-gcc.exe").is_file())
+            {
+                c.arg("-Clink-self-contained=yes");
+            }
+        }
+    }
+    exit(code(c.status(), rustc))
+}
+
+/// What the linker was really given: a long list comes in a file.
+fn spelled_out(args: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    for a in args {
+        let Some(bytes) = a.strip_prefix('@').and_then(|f| fs::read(f).ok()) else {
+            out.push(a.clone());
+            continue;
+        };
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            let wide: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            out.extend(String::from_utf16_lossy(&wide).lines().map(|l| l.trim().trim_matches('"').replace("\\\"", "\"")));
+            continue;
+        }
+        for l in String::from_utf8_lossy(&bytes).lines() {
+            let (mut word, mut c) = (String::new(), l.trim_matches('"').chars());
+            while let Some(x) = c.next() {
+                word.push(if x == '\\' { c.next().unwrap_or('\\') } else { x });
+            }
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// Called by rustc as the linker: links as asked, and writes `<program>.parts` beside the program.
+pub fn link(args: &[String]) -> ! {
+    let all = spelled_out(args);
+    let microsoft = all.iter().find_map(|a| a.get(..5).filter(|k| k.eq_ignore_ascii_case("/OUT:")).map(|_| a[5..].to_string()));
+    let out = microsoft.clone().or_else(|| all.iter().position(|a| a == "-o").and_then(|i| all.get(i + 1)).cloned()).unwrap_or_default();
+    let (map, parts) = (PathBuf::from(format!("{out}.map")), PathBuf::from(format!("{out}.parts")));
+    let _ = fs::remove_file(&parts);
+    let real = env::var(REAL).unwrap_or("cc".into());
+    let more = if microsoft.is_some() { format!("/MAP:{}", map.display()) } else { "-Wl,-t".into() }; // -t: say which files went in
+    let done = Command::new(&real).args(args).arg(more).output();
+    let Ok(done) = done.map_err(|e| eprintln!("cargo still: the linker {real} does not start: {e}")) else { exit(1) };
+    if !done.status.success() {
+        let _ = fs::remove_file(&map);
+        exit(code(Command::new(&real).args(args).status(), &real)); // as if we were not here
+    }
+    let kind = env::var(KIND).unwrap_or("harness".into());
+    let written = std::panic::catch_unwind(|| {
+        let files: Vec<PathBuf> = all.iter().filter(|a| [".o", ".obj", ".rlib"].iter().any(|e| a.ends_with(e))).map(PathBuf::from).filter(|p| p.is_file()).collect();
+        let exe = fs::read(&out).ok()?;
+        let (functions, more) = if microsoft.is_some() {
+            let libs: Vec<&String> = all.iter().filter(|a| a.to_lowercase().ends_with(".lib")).collect();
+            (image::functions_of_map(&String::from_utf8_lossy(&fs::read(&map).ok()?))?, format!("{:?} {libs:?}", env::var_os("LIB")))
+        } else {
+            (image::functions(&exe)?, system_files(&String::from_utf8_lossy(&done.stdout)))
+        };
+        parts::write(&files, &functions, &more, &kind, &parts)
+    });
+    if !matches!(written, Ok(Some(()))) {
+        // then this program counts as a whole
+        let _ = fs::write(&parts, format!("{kind}\n{}\n", image::as_it_runs(Path::new(&out)).unwrap_or_default()));
+    }
+    let _ = fs::remove_file(&map);
+    exit(0)
+}
+
+/// Out of what the linker said: everything that went in beside our own objects, by name and content.
+fn system_files(said: &str) -> String {
+    let mut all: Vec<String> = said
+        .lines()
+        .map(|l| l.trim().trim_start_matches('(').split(")").next().unwrap_or_default().split('(').next().unwrap_or_default().trim())
+        .filter(|f| !f.contains(".rlib") && !f.contains(".rcgu.o") && !f.ends_with("symbols.o") && !f.contains(".so"))
+        .filter_map(|f| Some(format!("{} {}", Path::new(f).file_name()?.to_string_lossy(), crate::sum::Sum::of(&fs::read(f).ok()?))))
+        .collect();
+    all.sort();
+    all.dedup();
+    all.join(" ")
+}
