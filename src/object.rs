@@ -2,7 +2,7 @@
 //! that only moved looks the same as before.
 use crate::image::{n16, n32, n64, short, text};
 use crate::sum::Sum;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 /// What a section holds.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -67,17 +67,28 @@ pub struct Symbol {
     pub size: u64,
 }
 pub struct Object {
-    bytes: Vec<u8>,
+    bytes: Cow<'static, [u8]>,
     pub sections: Vec<Section>,
     pub symbols: Vec<Symbol>,
+    /// The symbols that lie in each section.
+    pub lie_in: Vec<Vec<u32>>,
     pub coff: bool,
     /// The fingerprint of the whole, for an object whose functions share one section and cannot be told apart safely.
     pub lump: Option<String>,
 }
 
 impl Object {
-    pub fn read(b: &[u8]) -> Option<Object> {
-        if b.starts_with(b"\x7fELF\x02") { elf(b) } else { coff(b) }
+    pub fn read(b: &'static [u8]) -> Option<Object> {
+        let mut o = if b.starts_with(b"\x7fELF\x02") { elf(b) } else { coff(b) }?;
+        o.lie_in = vec![vec![]; o.sections.len()];
+        for (i, y) in o.symbols.iter().enumerate().filter(|y| y.1.section != 0) {
+            o.lie_in.get_mut(y.section)?.push(i as u32);
+        }
+        Some(o)
+    }
+    /// The symbols that lie in a section.
+    pub fn inside(&self, section: usize) -> impl Iterator<Item = &Symbol> {
+        self.lie_in[section].iter().map(|i| &self.symbols[*i as usize])
     }
     pub fn body(&self, section: usize) -> &[u8] {
         let s = &self.sections[section];
@@ -86,7 +97,7 @@ impl Object {
 }
 
 /// The objects in an archive (`.rlib`, `.a`), or the one object itself.
-pub fn members(b: &[u8]) -> Vec<&[u8]> {
+pub fn members(b: &'static [u8]) -> Vec<&'static [u8]> {
     if !b.starts_with(b"!<arch>\n") {
         return vec![b];
     }
@@ -99,7 +110,7 @@ pub fn members(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-fn elf(b: &[u8]) -> Option<Object> {
+fn elf(b: &'static [u8]) -> Option<Object> {
     const X86_64: usize = 62;
     if n16(b, 18) != X86_64 {
         return None;
@@ -177,11 +188,11 @@ fn elf(b: &[u8]) -> Option<Object> {
     for s in sections.iter_mut().filter(|s| s.is.code) {
         s.with = s.name.strip_prefix(".text").and_then(|n| tables.get(n)).into_iter().chain(tables.get("")).copied().collect();
     }
-    Some(Object { bytes: b.to_vec(), sections, symbols, coff: false, lump: None })
+    Some(Object { bytes: b.into(), sections, symbols, lie_in: vec![], coff: false, lump: None })
 }
 
 /// In COFF the number that goes with an address stands in the bytes themselves: it is taken out here, and zeros are left behind.
-fn coff(b: &[u8]) -> Option<Object> {
+fn coff(b: &'static [u8]) -> Option<Object> {
     const X86_64: usize = 0x8664;
     let big = n16(b, 0) == 0 && n16(b, 2) == 0xffff;
     if b.len() < 56 || n16(b, if big { 6 } else { 0 }) != X86_64 || big && n16(b, 4) < 2 {
@@ -267,7 +278,7 @@ fn coff(b: &[u8]) -> Option<Object> {
             sections[of].with.push(s);
         }
     }
-    let mut o = Object { bytes, sections, symbols, coff: true, lump: None };
+    let mut o = Object { bytes: bytes.into(), sections, symbols, lie_in: vec![], coff: true, lump: None };
     let mut starts: Vec<Vec<u64>> = vec![vec![]; count + 1];
     for y in o.symbols.iter().filter(|y| y.is == Is::Function && y.section > 0) {
         if !starts[y.section].contains(&y.value) {

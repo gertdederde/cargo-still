@@ -5,7 +5,7 @@ use crate::follow::{Seen, Words};
 use crate::image::{n16, n32, n64, text};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::{fs::FileExt, process::CommandExt};
-use std::{ffi::c_long, fs, io, path::Path, process::Command};
+use std::{ffi::c_long, fs, io, path::Path, process::Command, sync::Arc, sync::Mutex};
 
 unsafe extern "C" {
     fn ptrace(what: c_long, pid: i32, a: *mut u8, b: *mut u8) -> c_long;
@@ -47,8 +47,13 @@ struct Filter {
 /// What a watched call means: the letter of its row, and which arguments hold the folder and the path (-1: relative to where the program stands).
 const WATCHED: &[(u32, char, i8, u8)] = &[
     (2, 'o', -1, 0),
-    (59, 's', -1, 0),
-    (322, 's', 0, 1),
+    (59, 'g', -1, 0),
+    (80, 's', -1, 0),
+    (86, 'r', -1, 0),
+    (265, 'r', 0, 1),
+    (259, 'w', 0, 1),
+    (49, 'b', 0, 0),
+    (322, 'g', 0, 1),
     (257, 'o', 0, 1),
     (437, 'O', 0, 1),
     (85, 'w', -1, 0),
@@ -92,6 +97,13 @@ fn regs(pid: i32) -> Option<Regs> {
     (unsafe { ptrace(GETREGS, pid, std::ptr::null_mut(), r.as_mut_ptr() as _) } == 0).then_some(r)
 }
 
+/// The code of a program with a stop on each function, and what stood there: the same for all its tests.
+#[derive(Default)]
+pub struct Stops {
+    code: Arc<[u8]>,
+    was: Arc<[u8]>,
+}
+
 struct Program {
     memory: fs::File,
     /// Where it is loaded, when it is the test itself.
@@ -119,12 +131,18 @@ impl Program {
         None
     }
     /// Lays a stop on every function.
-    fn lay(&self, base: u64, at: &[u64], was: &mut Vec<u8>) -> io::Result<()> {
+    fn lay(&self, base: u64, at: &[u64], stops: &Mutex<Stops>) -> io::Result<()> {
         let (Some(first), Some(last)) = (at.first(), at.last()) else { return Ok(()) };
-        let mut code = vec![0u8; (last - first + 1) as usize];
-        self.memory.read_exact_at(&mut code, base + first)?;
-        *was = at.iter().map(|a| code[(a - first) as usize]).collect();
-        at.iter().for_each(|a| code[(a - first) as usize] = 0xCC);
+        let mut stops = stops.lock().unwrap();
+        if stops.code.is_empty() {
+            let mut code = vec![0u8; (last - first + 1) as usize];
+            self.memory.read_exact_at(&mut code, base + first)?;
+            stops.was = at.iter().map(|a| code[(a - first) as usize]).collect::<Vec<_>>().into();
+            at.iter().for_each(|a| code[(a - first) as usize] = 0xCC);
+            stops.code = code.into();
+        }
+        let code = stops.code.clone();
+        drop(stops);
         self.memory.write_all_at(&code, base + first)
     }
     /// Lays stops on `getenv`, once the C library is there. Only where its first instruction is one that is easily done by hand.
@@ -186,7 +204,7 @@ impl Program {
 }
 
 /// Runs it to its end. `at`: where the functions of `exe` begin, sorted.
-pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
+pub fn run(command: &mut Command, exe: &Path, at: &[u64], stops: &Mutex<Stops>) -> io::Result<Seen> {
     let mut rules = vec![
         Rule { code: 0x20, yes: 0, no: 0, k: 4 },
         Rule { code: 0x15, yes: 1, no: 0, k: 0xC000_003E },
@@ -215,7 +233,7 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
     let child = command.spawn()?;
     let root = child.id() as i32;
     let mut seen = Seen { hit: vec![false; at.len()], ..Default::default() };
-    let mut was = vec![];
+    let mut was: Arc<[u8]> = Default::default();
     let mut programs: HashMap<i32, Program> = HashMap::new(); // by the number of the process
     let mut of: HashMap<i32, i32> = HashMap::new(); // which process a thread is of
     let mut fresh: HashSet<i32> = HashSet::new(); // announced, but not yet stopped for the first time
@@ -255,11 +273,14 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
                 let maps = fs::read_to_string(format!("/proc/{pid}/maps"))?;
                 let name = fs::read_link(format!("/proc/{pid}/exe"))?;
                 let row = maps.lines().find(|l| l.ends_with(&*name.to_string_lossy())).unwrap_or("0-");
-                let base = if n16(&fs::read(exe)?, 16) == 2 { 0 } else { u64::from_str_radix(row.split('-').next().unwrap(), 16).unwrap_or(0) };
+                let mut head = [0; 64];
+                let _ = fs::File::open(exe)?.read_at(&mut head, 0)?;
+                let base = if n16(&head, 16) == 2 { 0 } else { u64::from_str_radix(row.split('-').next().unwrap(), 16).unwrap_or(0) };
                 p.base = Some(base);
-                p.lay(base, at, &mut was)?;
+                p.lay(base, at, stops)?;
+                was = stops.lock().unwrap().was.clone();
             } else if let Ok(name) = fs::read_link(format!("/proc/{pid}/exe")) {
-                seen.row('r', &name.to_string_lossy());
+                seen.row('x', &name.to_string_lossy());
                 seen.words = Words::Unseen; // what it asks for is not seen: all words count
             }
             of.insert(pid, pid);
@@ -327,8 +348,7 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
             let a = r[RIP] - 1;
             if let Some(i) = p.base.and_then(|base| at.binary_search(&a.wrapping_sub(base)).ok()).filter(|i| *i < was.len()) {
                 // two threads may stand here at once: the second only goes back
-                let mut now = [0];
-                if p.memory.read_exact_at(&mut now, a).is_err() || now[0] == 0xCC && p.memory.write_all_at(&was[i..=i], a).is_err() {
+                if p.memory.write_all_at(&was[i..=i], a).is_err() {
                     seen.lost("a stop could not be taken away");
                 }
                 seen.hit[i] = true;
@@ -353,7 +373,6 @@ pub fn run(command: &mut Command, exe: &Path, at: &[u64]) -> io::Result<Seen> {
         }
         on(pid, signal); // its own business
     }
-    drop(child);
     Ok(seen)
 }
 
@@ -382,7 +401,20 @@ fn called(p: &Program, pid: i32, r: &Regs, seen: &mut Seen) {
             }
             _ => {}
         }
-        let named = if path == 9 { Some(String::new()) } else { p.text(args[path as usize]) };
+        if what == 'b' {
+            let mut b = [0u8; 2];
+            let _ = p.memory.read_at(&mut b, args[1]);
+            if b != [1, 0] {
+                continue; // no socket that is a file
+            }
+        }
+        let named = if what == 'b' {
+            p.text(args[1] + 2)
+        } else if path == 9 {
+            Some(String::new())
+        } else {
+            p.text(args[path as usize])
+        };
         let Some(named) = named else { continue }; // no path, and the call says so itself
         if named.is_empty() && path != 9 {
             continue; // about a file that is open already
@@ -413,6 +445,26 @@ fn called(p: &Program, pid: i32, r: &Regs, seen: &mut Seen) {
             'w' if matches!(r[NUMBER], 83 | 258) && Path::new(&full).exists() => 's',
             w => w,
         };
+        // the loader fetches the libraries before the first function
+        let what = if what == 'r' && p.base.is_some() && !p.looked { 'x' } else { what };
+        let there = std::fs::symlink_metadata(&full).is_ok();
+        let what = match what {
+            'w' | 'b' if !there => 'n',
+            // moved from here, or changed in part
+            'w' if matches!((r[NUMBER], path), (82, 0) | (264 | 316, 1) | (76 | 90 | 268, _)) => 'W',
+            'b' => 'w',
+            what => what,
+        };
+        // through a link: what it leads to counts too, also when the link was made by the test
+        if matches!(what, 'r' | 's' | 'l')
+            && let Ok(real) = fs::canonicalize(&full)
+            && real.as_os_str() != full.as_str()
+        {
+            seen.row(what, &real.to_string_lossy());
+        }
+        if there {
+            seen.there.insert(full.clone());
+        }
         seen.row(what, &full);
     }
 }

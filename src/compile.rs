@@ -6,6 +6,10 @@ use std::{env, fs, path::Path, path::PathBuf, process::Command, process::exit};
 pub const LINKER: &str = "still-joins";
 const REAL: &str = "STILL_REAL_LINKER";
 const KIND: &str = "STILL_KIND";
+/// A program that is no test, but that a test may start.
+pub const STARTED: &str = "started";
+/// The programs whose tests are done sooner than the list of their parts would be: no list is made for those.
+pub const BRIEF: &str = "brief";
 
 fn code(status: std::io::Result<std::process::ExitStatus>, what: &str) -> i32 {
     status.map(|s| s.code().unwrap_or(1)).unwrap_or_else(|e| {
@@ -30,7 +34,8 @@ pub fn compile(rustc: &str, args: &[String]) -> ! {
         let harness = args.iter().any(|a| a == "--test");
         let plain = args.windows(2).any(|w| w[0] == "--cfg" && w[1] == "test");
         let joins = env::current_exe().ok().map(|e| e.with_file_name(format!("{LINKER}{}", env::consts::EXE_SUFFIX))).filter(|j| j.is_file());
-        if let Some(joins) = joins.filter(|_| harness || plain) {
+        let program = after("--crate-type") == Some("bin") && !name.starts_with("build_script_");
+        if let Some(joins) = joins.filter(|_| harness || plain || program) {
             let theirs = args.iter().filter_map(|a| a.strip_prefix("-Clinker=").or(a.strip_prefix("linker="))).next_back();
             let default = if target.contains("-msvc") {
                 "link.exe"
@@ -41,7 +46,18 @@ pub fn compile(rustc: &str, args: &[String]) -> ! {
             } else {
                 "cc"
             };
-            c.env(REAL, theirs.unwrap_or(default)).env(KIND, if harness { "harness" } else { "plain" }).arg(format!("-Clinker={}", joins.display()));
+            c.env(REAL, theirs.unwrap_or(default))
+                .env(
+                    KIND,
+                    if harness {
+                        "harness"
+                    } else if plain {
+                        "plain"
+                    } else {
+                        STARTED
+                    },
+                )
+                .arg(format!("-Clinker={}", joins.display()));
             if args.iter().any(|a| a == "strip=symbols" || a == "-Cstrip=symbols") {
                 c.arg("-Cstrip=none");
             }
@@ -97,7 +113,9 @@ pub fn link(args: &[String]) -> ! {
         exit(code(Command::new(&real).args(args).status(), &real)); // as if we were not here
     }
     let kind = env::var(KIND).unwrap_or("harness".into());
-    let written = std::panic::catch_unwind(|| {
+    let me = env::current_exe().unwrap_or_default();
+    let brief = Path::new(&out).file_name().is_some_and(|n| me.with_file_name(BRIEF).join(n).is_file());
+    let work = || {
         let files: Vec<PathBuf> = all.iter().filter(|a| [".o", ".obj", ".rlib"].iter().any(|e| a.ends_with(e))).map(PathBuf::from).filter(|p| p.is_file()).collect();
         let exe = fs::read(&out).ok()?;
         let (functions, more) = if microsoft.is_some() {
@@ -106,11 +124,26 @@ pub fn link(args: &[String]) -> ! {
         } else {
             (image::functions(&exe)?, system_files(&String::from_utf8_lossy(&done.stdout)))
         };
+        if brief {
+            return parts::write_brief(&functions, &image::as_it_runs(Path::new(&out))?, &kind, &parts);
+        }
         parts::write(&files, &functions, &(more + &told(&all, &out)), &kind, &parts)
-    });
-    if !matches!(written, Ok(Some(()))) {
+    };
+    let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok().flatten();
+    if written.is_none() {
         // then this program counts as a whole
-        let _ = fs::write(&parts, format!("{kind}\n{}\n", image::as_it_runs(Path::new(&out)).unwrap_or_default()));
+        let whole = image::as_it_runs(Path::new(&out)).unwrap_or_default();
+        let _ = fs::write(&parts, format!("{kind}\n{whole}\n{whole}\n"));
+    }
+    if kind == STARTED {
+        // for who meets this program later, wherever it was copied to: the same as long as all its parts are
+        let rows = fs::read_to_string(&parts).unwrap_or_default();
+        let sum = rows.lines().nth(2).unwrap_or_default();
+        if let Some(whole) = image::as_it_runs(Path::new(&out)) {
+            let _ = fs::create_dir_all(me.with_file_name(STARTED));
+            let _ = fs::write(me.with_file_name(STARTED).join(whole), sum);
+        }
+        let _ = fs::remove_file(&parts);
     }
     let _ = fs::remove_file(&map);
     exit(0)

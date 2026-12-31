@@ -85,7 +85,17 @@ pub fn functions_of_map(map: &str) -> Option<Functions> {
     (!all.is_empty()).then_some(all)
 }
 
-/// A fingerprint of a program or library as it will run. Left out: what never reaches the processor (debug information) and what a linker writes anew each time (the hour, a build number).
+/// A fingerprint of a program or library as it will run. Left out: what never reaches the processor (debug information, names) and what a linker writes anew each time (the hour, a build number).
+/// Where the system begins a program.
+pub fn entry(path: &Path) -> Option<u64> {
+    let mut b = vec![];
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, 4096), &mut b).ok()?;
+    if b.starts_with(b"MZ") {
+        return Some(n32(&b, n32(&b, 60) as usize + 40) as u64);
+    }
+    b.starts_with(b"\x7fELF\x02").then(|| n64(&b, 24))
+}
+
 pub fn as_it_runs(path: &Path) -> Option<String> {
     let mut b = std::fs::read(path).ok()?;
     let mut s = crate::sum::Sum::new();
@@ -105,35 +115,41 @@ pub fn as_it_runs(path: &Path) -> Option<String> {
         }
         return Some(s.end());
     }
-    if b.starts_with(b"MZ") {
-        for (at, len) in changing_parts_of_pe(&b).unwrap_or_default() {
-            if let Some(b) = b.get_mut(at..at + len) {
-                b.fill(0);
-            }
-        }
-    }
-    s.put(&b);
-    Some(s.end())
-}
-
-fn changing_parts_of_pe(b: &[u8]) -> Option<Vec<(usize, usize)>> {
-    let pe = n32(b, 60) as usize;
-    let (head, sections) = (pe + 24, pe + 24 + n16(b, pe + 20));
-    if n16(b, head) != 0x20b {
+    let pe = n32(&b, 60) as usize;
+    let (head, first) = (pe + 24, pe + 24 + n16(&b, pe + 20));
+    if !b.starts_with(b"MZ") || n16(&b, head) != 0x20b {
         return None;
     }
-    let mut out = vec![(pe + 8, 4), (head + 64, 4)]; // when it was linked, and the sum over the file
+    let sections: Vec<usize> = (0..n16(&b, pe + 6)).map(|k| first + k * 40).collect();
     let in_file = |rva: usize| {
-        (0..n16(b, pe + 6)).map(|k| sections + k * 40).find_map(|s| {
-            let from = n32(b, s + 12) as usize;
-            (rva >= from && rva < from + n32(b, s + 16) as usize).then(|| rva - from + n32(b, s + 20) as usize)
+        sections.iter().find_map(|s| {
+            let from = n32(&b, s + 12) as usize;
+            (rva >= from && rva < from + n32(&b, s + 16) as usize).then(|| rva - from + n32(&b, s + 20) as usize)
         })
     };
-    let (debug, len) = (n32(b, head + 160) as usize, n32(b, head + 164) as usize);
-    if debug != 0 {
-        for e in (0..len / 28).map(|k| k * 28).filter_map(|k| Some(in_file(debug)? + k)) {
-            out.extend([(e + 4, 4), (n32(b, e + 24) as usize, n32(b, e + 16) as usize)]);
+    // an entry about debugging holds the hour, and a number that is new each time
+    let (debug, len) = (n32(&b, head + 160) as usize, n32(&b, head + 164) as usize);
+    let entries: Vec<usize> = (0..len / 28).filter_map(|k| Some(in_file(debug)? + k * 28)).filter(|_| debug != 0).collect();
+    let empty: Vec<(usize, usize)> = entries.iter().flat_map(|e| [(*e, 28), (n32(&b, e + 24) as usize, n32(&b, e + 16) as usize)]).collect();
+    for (at, len) in empty {
+        if let Some(b) = b.get_mut(at..at + len) {
+            b.fill(0);
         }
     }
-    Some(out)
+    s.num(n32(&b, head + 16) as u64); // where it begins
+    s.put(b.get(head + 72..head + 104)?); // how much stack it gets
+    let strings = n32(&b, pe + 12) as usize + n32(&b, pe + 16) as usize * 18;
+    for h in sections {
+        let name = short(&b, h);
+        let name = name.strip_prefix('/').and_then(|n| n.parse::<usize>().ok()).map_or(name.clone(), |n| text(&b, strings + n));
+        if name.starts_with(".debug") {
+            continue;
+        }
+        let (long, at, len) = (n32(&b, h + 8), n32(&b, h + 20) as usize, n32(&b, h + 16) as usize);
+        s.put(name.as_bytes());
+        s.num(n32(&b, h + 12) as u64);
+        s.num(long as u64);
+        s.put(b.get(at..at + len)?);
+    }
+    Some(s.end())
 }

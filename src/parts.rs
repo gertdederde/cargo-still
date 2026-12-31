@@ -3,10 +3,10 @@
 //!
 //! One thing is left out on purpose: the row and column in a panic's `Location` (its file stays). A remark higher up in a file is no change of the program.
 use crate::image::n64;
-use crate::object::{Is, Kind, Object, members};
+use crate::object::{Is, Kind, Object, Reloc, members};
 use crate::sum::Sum;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::{fs, path::Path, path::PathBuf};
+use std::{fs, path::Path, path::PathBuf, sync::Mutex, sync::atomic::AtomicUsize, sync::atomic::Ordering};
 
 /// Where in a mangled name the number of a crate stands, and the name of that crate: `Cs<number>_<length><name>`. The number changes with any line in the crate's `Cargo.toml`.
 fn crates(name: &str) -> Vec<(usize, usize, &str)> {
@@ -70,6 +70,28 @@ fn reads(code: &[u8], at: usize) -> usize {
     }
 }
 
+/// Does the same with each, on all processors, and keeps the order.
+fn beside<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let hands = std::thread::available_parallelism().map_or(4, |n| n.get()).min(all.len());
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let hand = || {
+            let mut out = vec![];
+            while let i = next.fetch_add(1, Ordering::Relaxed)
+                && i < all.len()
+            {
+                out.push((i, work(&all[i])));
+            }
+            out
+        };
+        // data can refer to data very deep: this wants a large stack
+        let hands: Vec<_> = (0..hands).filter_map(|_| std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, hand).ok()).collect();
+        hands.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
 /// A stretch of a section: object, section, from, to.
 type Piece = (usize, usize, usize, usize);
 
@@ -79,14 +101,17 @@ struct Program {
     named: HashMap<String, (usize, usize)>,
     /// Names that more than one crate has (two versions of one library): there the number stays, or they would be taken for each other.
     twice: HashSet<String>,
+    /// The rows of source files, as they are now.
+    sources: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl Program {
     fn read(files: &[PathBuf]) -> Option<Program> {
-        let mut objects = vec![];
-        for f in files {
-            objects.extend(members(&fs::read(f).ok()?).into_iter().filter_map(Object::read));
+        let mut all: Vec<&'static [u8]> = vec![];
+        for f in beside(files, |f| fs::read(f).ok()) {
+            all.extend(members(f?.leak())); // this process ends soon
         }
+        let objects: Vec<Object> = beside(&all, |b| Object::read(b)).into_iter().flatten().collect();
         let (mut named, mut twice) = (HashMap::new(), HashSet::new());
         let mut first: HashMap<&str, &str> = HashMap::new();
         for (i, o) in objects.iter().enumerate() {
@@ -101,7 +126,7 @@ impl Program {
                 }
             }
         }
-        Some(Program { objects, named, twice })
+        Some(Program { objects, named, twice, sources: Default::default() })
     }
 
     /// A name without what says nothing of the function: the number of its crate, and that of the piece it was compiled in.
@@ -149,13 +174,13 @@ impl Program {
         } else {
             let part = &body[from.min(body.len())..to.min(body.len())];
             // core::panic::Location: a pointer to the file name, its length, row, column
-            let nameless =
-                || o.symbols.iter().filter(|y| y.section == section && y.is != Is::Section).all(|y| ["anon.", "alloc_", ".rdata", ".data"].iter().any(|n| y.name.contains(n)));
+            let nameless = || o.inside(section).filter(|y| y.is != Is::Section).all(|y| ["anon.", "alloc_", ".rdata", ".data"].iter().any(|n| y.name.contains(n)));
             let numbers = |at: usize| n64(part, at) >> 32 != 0 && n64(part, at) as u32 != 0;
-            let location = !s.is.code && part.len() == 24 && numbers(16) && matches!(s.relocs[..], [r] if r.at == 0 && self.names_a_source_file(o, r.symbol, r.plus)) && nameless();
+            let location =
+                !s.is.code && part.len() == 24 && numbers(16) && matches!(s.relocs[..], [ref r] if r.at == 0 && self.is_a_place((object, section), r, n64(part, 16))) && nameless();
             h.put(if location { &part[..16] } else { part });
         }
-        for r in s.relocs.iter().filter(|r| (from as u64..to as u64).contains(&r.at)) {
+        for r in s.relocs[s.relocs.partition_point(|r| r.at < from as u64)..].iter().take_while(|r| r.at < to as u64) {
             h.num(r.at - from as u64);
             h.num(r.kind.number());
             self.put_target(object, s.is.code.then_some((body, r.at as usize)), r.kind, r.symbol, r.plus, seen, h);
@@ -183,7 +208,7 @@ impl Program {
             let (mut name, mut plus) = (if y.is == Is::Section { &s.name } else { &y.name }, plus);
             let mut start = y.is == Is::Function && offset == 0;
             if y.is == Is::Section {
-                let inside = o.symbols.iter().filter(|f| f.section == y.section && f.is == Is::Function && f.value as i64 <= offset);
+                let inside = o.inside(y.section).filter(|f| f.is == Is::Function && f.value as i64 <= offset);
                 if let Some(f) = inside.max_by_key(|f| f.value) {
                     (name, plus) = (&f.name, plus - f.value as i64);
                     start = f.value as i64 == offset;
@@ -263,7 +288,7 @@ impl Program {
         let test = |&(o, s): &(usize, usize)| {
             let r = &self.objects[o].sections[s].relocs;
             let calls = r.iter().any(|r| self.section_of(o, r.symbol).is_some_and(|(o, s)| self.objects[o].sections[s].is.code));
-            calls && r.iter().any(|r| self.names_a_source_file(&self.objects[o], r.symbol, r.plus))
+            calls && r.iter().any(|r| self.source_file((o, s), r).is_some())
         };
         let near = data((object, section));
         let rows = near.iter().filter(|(o, s)| self.objects[*o].sections[*s].relocs.len() * 8 == self.objects[*o].sections[*s].len);
@@ -280,9 +305,7 @@ impl Program {
         for at in (0..body.len()).step_by(8) {
             if let Some(r) = address(at) {
                 self.put_target(object, None, r.kind, r.symbol, r.plus, &mut seen, &mut h);
-                let to = o.symbols.get(r.symbol as usize).filter(|y| y.section != 0 && !o.sections[y.section].is.code);
-                let from = to.map(|y| (y.section, (y.value as i64 + r.plus) as usize));
-                texts.extend(from.and_then(|(s, a)| Some(String::from_utf8_lossy(o.body(s).get(a..a.checked_add(n64(body, at + 8) as usize)?)?).into_owned())));
+                texts.extend(self.text((object, section), r).map(|b| String::from_utf8_lossy(b).into_owned()));
                 continue;
             }
             // a length stands behind an address, a choice is small, and what is unused is large
@@ -293,16 +316,39 @@ impl Program {
         (texts, h.end())
     }
 
-    fn names_a_source_file(&self, o: &Object, symbol: u32, plus: i64) -> bool {
-        let Some(y) = o.symbols.get(symbol as usize).filter(|y| y.section != 0) else { return false };
-        let b = o.body(y.section);
-        let b = &b[((y.value as i64 + plus).clamp(0, b.len() as i64)) as usize..];
-        let b = if y.size > 0 { &b[..(y.size as usize).min(b.len())] } else { b };
-        b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())].ends_with(b".rs")
+    /// Is there something at that row and column of a source file here? A panic tells such a place; most data that only looks like it does not.
+    /// (The compiler, and so the linker, runs in the folder that the names of the files start from.)
+    fn is_a_place(&self, from: (usize, usize), r: &Reloc, numbers: u64) -> bool {
+        let (row, column) = (numbers as u32 as usize, (numbers >> 32) as usize);
+        let Some(name) = self.source_file(from, r) else { return false };
+        if name.contains("/registry/src/") {
+            return false; // nobody changes those: let the numbers count
+        }
+        let mut sources = self.sources.lock().unwrap();
+        let rows = sources.entry(name.clone()).or_insert_with(|| fs::read_to_string(&name).unwrap_or_default().lines().map(String::from).collect());
+        rows.get(row - 1).and_then(|l| l.chars().nth(column - 1)).is_some_and(|c| !c.is_whitespace())
+    }
+
+    fn source_file(&self, from: (usize, usize), r: &Reloc) -> Option<String> {
+        let b = self.text(from, r)?;
+        let b = b.strip_suffix(b"\0").unwrap_or(b);
+        b.ends_with(b".rs").then(|| String::from_utf8_lossy(b).into_owned())
+    }
+
+    /// The text that an address in the data points to, in whatever object it lies. Its length stands behind the address:
+    /// where it ends is not to be seen, for a text of 16 letters may lie in a row with all else that is 16 bytes long.
+    fn text(&self, (object, section): (usize, usize), r: &Reloc) -> Option<&[u8]> {
+        let len = self.objects[object].body(section).get(r.at as usize + 8..)?.first_chunk().map(|b| u64::from_le_bytes(*b))?;
+        let y = self.objects[object].symbols.get(r.symbol as usize)?;
+        let (object, symbol) = if y.section != 0 { (object, r.symbol as usize) } else { *self.named.get(&y.name)? };
+        let o = &self.objects[object];
+        let y = &o.symbols[symbol];
+        let at = usize::try_from(y.value as i64 + r.plus).ok()?;
+        o.body(y.section).get(at..at.checked_add(len as usize)?).filter(|_| !o.sections[y.section].is.code)
     }
 }
 
-/// Writes `<program>.parts`: a word on the program (`harness` or `plain`), what always counts, then `address fingerprint name` for each function.
+/// Writes `<program>.parts`: a word on the program (`harness` or `plain`), what always counts, all of it in 1 fingerprint, then `address fingerprint name` for each function.
 ///
 /// `files`: the objects and archives the linker was given. `functions`: where each function lies in the program. `more`: a word on everything else that went in.
 /// Which of two functions with one name came into the program does not show, so they count together. Nor does it show which objects of an archive came in, so what
@@ -326,14 +372,13 @@ pub fn write(files: &[PathBuf], functions: &[(u64, String)], more: &str, kind: &
         }
     }
     let wanted: HashSet<&str> = functions.iter().map(|f| &*f.1).collect();
-    let mut always = BTreeSet::from([Sum::of(more.as_bytes())]);
-    let mut sums: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut known: HashMap<&str, String> = HashMap::new();
-    for (i, o) in program.objects.iter().enumerate() {
+    let of_one = |i: &usize| {
+        let (i, o) = (*i, &program.objects[*i]);
+        let (mut always, mut sums) = (vec![], vec![]);
         for (k, s) in o.sections.iter().enumerate() {
             let early = [".init_array", ".fini_array", ".ctors", ".CRT$"].iter().any(|n| s.name.starts_with(n));
             if s.is.loaded && (s.is.thread_local || early || gathered(&s.name)) {
-                always.insert(program.alone((i, k, 0, s.len)));
+                always.push(program.alone((i, k, 0, s.len)));
             }
         }
         for y in o.symbols.iter().filter(|y| y.is == Is::Function && y.section != 0) {
@@ -346,8 +391,18 @@ pub fn write(files: &[PathBuf], functions: &[(u64, String)], more: &str, kind: &
                     program.put((i, *with, 0, o.sections[*with].len), &mut seen, &mut h);
                 }
             }
-            let plain = known.entry(name).or_insert_with(|| program.plain(name));
-            sums.entry(plain.clone()).or_default().insert(h.end());
+            sums.push((*name, program.plain(name), h.end()));
+        }
+        (always, sums)
+    };
+    let mut always = BTreeSet::from([Sum::of(more.as_bytes())]);
+    let mut sums: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut known: HashMap<&str, String> = HashMap::new();
+    for (early, functions) in beside(&(0..program.objects.len()).collect::<Vec<_>>(), of_one) {
+        always.extend(early);
+        for (name, plain, sum) in functions {
+            sums.entry(plain.clone()).or_default().insert(sum);
+            known.insert(name, plain);
         }
     }
     // a linker may lay two functions that are the same in one place: then all their names stand there
@@ -357,15 +412,28 @@ pub fn write(files: &[PathBuf], functions: &[(u64, String)], more: &str, kind: &
             at.entry(*a).or_default().insert(plain);
         }
     }
-    let mut out = format!("{kind}\n{}\n", Sum::of(always.into_iter().collect::<String>().as_bytes()));
+    let always = Sum::of(always.into_iter().collect::<String>().as_bytes());
+    let mut out = String::new();
+    let mut whole = Sum::new(); // where the functions lie does not count
+    whole.put(always.as_bytes());
     for (a, names) in at {
         let all: String = names.iter().flat_map(|n| sums[*n].iter().map(|s| &**s)).collect();
-        out += &format!("{a:x} {} {}\n", Sum::of(all.as_bytes()), names.into_iter().collect::<Vec<_>>().join(" + "));
+        let row = format!("{} {}\n", Sum::of(all.as_bytes()), names.into_iter().collect::<Vec<_>>().join(" + "));
+        whole.put(row.as_bytes());
+        out += &format!("{a:x} {row}");
     }
     for (name, sum) in tests {
-        out += &format!("test {sum} {name}\n");
+        let row = format!("test {sum} {name}\n");
+        whole.put(row.as_bytes());
+        out += &row;
     }
-    fs::write(to, out).ok()
+    fs::write(to, format!("{kind}\n{always}\n{}\n{out}", whole.end())).ok()
+}
+
+/// The same for a program that only counts as a whole: `<kind> brief`, and no more functions than needed to see that it asks for the whole environment.
+pub fn write_brief(functions: &[(u64, String)], whole: &str, kind: &str, to: &Path) -> Option<()> {
+    let rows: String = functions.iter().filter(|f| f.1.contains(ALL_WORDS)).map(|f| format!("{:x} - {}\n", f.0, f.1)).collect();
+    fs::write(to, format!("{kind} brief\n-\n{whole}\n{rows}")).ok()
 }
 
 /// A section with a name of its own, that a program walks through from its start to its end: nobody refers to what lies in it.
@@ -415,11 +483,19 @@ fn is_main(name: &str) -> bool {
     }
 }
 
+/// In the name of the function that asks for all of the environment at once.
+pub const ALL_WORDS: &str = "3std3env7vars_os";
+
 /// The same read back.
 #[derive(Default)]
 pub struct Parts {
     pub harness: bool,
     pub always: String,
+    pub whole: String,
+    /// The whole program counts, whatever was seen of it: its tests ran together.
+    pub together: bool,
+    #[cfg(target_os = "linux")]
+    pub stops: Mutex<crate::linux::Stops>,
     /// Where the functions begin, sorted, and the short name of each.
     pub at: Vec<u64>,
     pub names: Vec<String>,
@@ -432,7 +508,11 @@ impl Parts {
     pub fn read(path: &Path) -> Option<Parts> {
         let all = fs::read_to_string(path).ok()?;
         let mut lines = all.lines();
-        let mut p = Parts { harness: lines.next()? == "harness", always: lines.next()?.into(), ..Default::default() };
+        let kind = lines.next()?;
+        let mut p = Parts { harness: kind.starts_with("harness"), always: lines.next()?.into(), whole: lines.next()?.into(), ..Default::default() };
+        if kind.ends_with(" brief") {
+            return Some(p);
+        }
         for l in lines {
             let mut w = l.splitn(3, ' ');
             let (at, sum, name) = (w.next()?, w.next()?, w.next()?);
@@ -446,6 +526,23 @@ impl Parts {
             p.names.push(short.clone());
             p.sums.insert(short.clone(), sum.into());
             p.long.insert(short, name.into());
+        }
+        Some(p)
+    }
+    /// Only what is needed to run all tests of a program together: stops where it begins, and where it asks for the whole environment.
+    pub fn read_together(path: &Path, exe: &Path) -> Option<Parts> {
+        let all = fs::read_to_string(path).ok()?;
+        let mut lines = all.lines();
+        let mut p = Parts { harness: lines.next()?.starts_with("harness"), always: lines.next()?.into(), whole: lines.next()?.into(), together: true, ..Default::default() };
+        let mut stops = BTreeMap::from([(crate::image::entry(exe)?, "the start")]);
+        for l in lines.filter(|l| l.contains(ALL_WORDS)) {
+            let mut w = l.splitn(3, ' ');
+            stops.insert(u64::from_str_radix(w.next()?, 16).ok()?, w.nth(1)?);
+        }
+        for (at, name) in stops {
+            p.at.push(at);
+            p.names.push(name.into());
+            p.long.insert(name.into(), name.into());
         }
         Some(p)
     }

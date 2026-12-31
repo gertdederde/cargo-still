@@ -179,7 +179,7 @@ fn name_of(h: H) -> Option<String> {
 
 /// Runs it to its end. `at`: where the functions of `exe` begin, sorted.
 pub fn run(c: &mut Command, exe: &Path, at: &[u64]) -> std::io::Result<Seen> {
-    let child = c.creation_flags(1 /* what it starts too */).env("_NO_DEBUG_HEAP", "1").spawn()?;
+    let mut child = c.creation_flags(1 /* what it starts too */).env("_NO_DEBUG_HEAP", "1").spawn()?;
     let root = child.id();
     let same = |s: &str| fs::canonicalize(s).ok() == fs::canonicalize(exe).ok(); // and its memory is given out as it always is
     let mut seen = Seen { hit: vec![false; at.len()], ..Default::default() };
@@ -224,7 +224,7 @@ pub fn run(c: &mut Command, exe: &Path, at: &[u64]) -> std::io::Result<Seen> {
                         seen.lost("a program or library could not be read");
                     }
                 } else if let Some(n) = name {
-                    seen.row('r', &n);
+                    seen.row('x', &n);
                 } else {
                     seen.lost("a program or library could not be read");
                 }
@@ -279,7 +279,7 @@ pub fn run(c: &mut Command, exe: &Path, at: &[u64]) -> std::io::Result<Seen> {
                 };
                 if let Some(n) = name {
                     let last = n.rsplit('\\').next().unwrap().to_lowercase();
-                    seen.row('r', &n);
+                    seen.row('x', &n);
                     let p = progs.get_mut(&pid).unwrap();
                     for (d, lib, f) in DOORS {
                         if lib == last {
@@ -378,7 +378,6 @@ pub fn run(c: &mut Command, exe: &Path, at: &[u64]) -> std::io::Result<Seen> {
             ContinueDebugEvent(pid, tid, how);
         }
     }
-    let mut child = child;
     let _ = child.wait();
     Ok(seen)
 }
@@ -397,7 +396,7 @@ fn asked(p: &Prog, d: Door, r: &Regs, seen: &mut Seen) {
                 } else if there && matches!(kind, 1 | 3) && access & 0x5000_0006 != 0 {
                     'W'
                 } else if access & 0x5001_0116 != 0 || kind != 1 || more & 0x1000 != 0 {
-                    'w'
+                    if there { 'w' } else { 'n' }
                 } else if access & 0x8200_0001 == 0 {
                     's'
                 } else if more & 1 != 0 {

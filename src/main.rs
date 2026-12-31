@@ -21,6 +21,7 @@ fn main() {
     }
     match args.get(1).map(stem).as_deref() {
         Some("__note") => run::note(&args[2..]),
+        Some("rustc") => compile::compile(&args[1], &args[2..]),
         Some(_) if std::env::var_os(run::NOTES).is_some() => compile::compile(&args[1], &args[2..]),
         Some("still") => run::still(&args[2..]),
         _ => run::still(&args[1..]),
